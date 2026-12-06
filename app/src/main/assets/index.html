@@ -36,14 +36,99 @@ html,body{margin:0;background:var(--color-bg);color:var(--color-fg)}
     Object.keys(draws).forEach(n => document.querySelectorAll('[data-draw="'+n+'"]').forEach(el => { try { draws[n](el); } catch(e){ console.error(n, e); } }));
   }
   const REMOTE = 'https://raw.githubusercontent.com/leegeneral999-collab/gojoseon-app/main/data/data.json';
-  function apply(remote){ if (!remote || typeof remote !== 'object' || !remote.monthly) return false; Object.keys(remote).forEach(k => { if (Array.isArray(remote[k])) DATA[k] = remote[k]; }); Object.keys(cache).forEach(k => delete cache[k]); return true; }
+  const BASE = {};
+  let LIVE = null;
+  function rebuild(){
+    Object.keys(BASE).forEach(k => { DATA[k] = BASE[k].slice(); });
+    if (LIVE) {
+      const L = LIVE;
+      const lp = (DATA.leader_px || []).filter(r => r.cycle === '2020년~ (HD현대중공업)');
+      if (L.price && L.date && !lp.some(r => r.date >= L.date)) DATA.leader_px = (DATA.leader_px || []).concat([{ date: L.date, cycle: '2020년~ (HD현대중공업)', price: String(L.price), note: '실시간', source: '네이버 증권(앱 새로고침)' }]);
+      const mc = (DATA.mktcap || []).filter(r => r.basis === '조선 3사');
+      if (L.cap3 && L.date && !mc.some(r => r.date >= L.date)) DATA.mktcap = (DATA.mktcap || []).concat([{ date: L.date, cap: String(Math.round(L.cap3 * 10) / 10), basis: '조선 3사', source: '네이버 증권(앱 새로고침)' }]);
+    }
+    Object.keys(cache).forEach(k => delete cache[k]);
+  }
+  function apply(remote){ if (!remote || typeof remote !== 'object' || !remote.monthly) return false; Object.keys(remote).forEach(k => { if (Array.isArray(remote[k])) DATA[k] = remote[k]; }); ['leader_px','mktcap'].forEach(k => { BASE[k] = (DATA[k] || []).slice(); }); return true; }
+  ['leader_px','mktcap'].forEach(k => { BASE[k] = (DATA[k] || []).slice(); });
   try { const saved = localStorage.getItem('gojoseon_data'); if (saved) apply(JSON.parse(saved)); } catch(e){}
-  window.addEventListener('DOMContentLoaded', () => {
-    runDraws(); let t; window.addEventListener('resize', () => { clearTimeout(t); t = setTimeout(runDraws, 150); });
+  try { const sl = localStorage.getItem('gojoseon_live'); if (sl) LIVE = JSON.parse(sl); } catch(e){}
+  rebuild();
+
+  // Native.get (앱) → CORS 없이 시세 페이지를 읽는다. 브라우저에서 열면 fetch로 시도.
+  const pend = {}; let seq = 0;
+  window.__nativeCb = (id, ok, text) => { const p = pend[id]; if (!p) return; delete pend[id]; ok ? p.res(text) : p.rej(new Error(String(text).slice(0, 160))); };
+  function nget(url){
+    if (window.Native && Native.get) return new Promise((res, rej) => { const id = 'r' + (++seq); pend[id] = { res, rej }; setTimeout(() => { if (pend[id]) { delete pend[id]; rej(new Error('timeout')); } }, 12000); Native.get(url, id); });
+    const ctl = new AbortController(); setTimeout(() => ctl.abort(), 10000);
+    return fetch(url, { cache: 'no-store', signal: ctl.signal }).then(r => r.ok ? r.text() : Promise.reject(new Error('HTTP ' + r.status)));
+  }
+  const STOCKS = [['329180', 'HD현대중공업'], ['042660', '한화오션'], ['010140', '삼성중공업']];
+  const num = s => { const v = parseFloat(String(s == null ? '' : s).replace(/[^0-9.\-]/g, '')); return isFinite(v) ? v : null; };
+  function joWon(s){ // "25조 5,671억" → 25.5671 (조원)
+    if (s == null) return null; s = String(s).replace(/,/g, '');
+    const jo = /([0-9.]+)\s*조/.exec(s), eok = /([0-9.]+)\s*억/.exec(s);
+    if (!jo && !eok) return null;
+    return (jo ? +jo[1] : 0) + (eok ? +eok[1] / 10000 : 0);
+  }
+  function quote(code){
+    const b = nget('https://m.stock.naver.com/api/stock/' + code + '/basic').then(JSON.parse);
+    const g = nget('https://m.stock.naver.com/api/stock/' + code + '/integration').then(JSON.parse).catch(() => null);
+    return Promise.all([b, g]).then(([bj, gj]) => {
+      let cap = null;
+      if (gj && Array.isArray(gj.totalInfos)) { const mv = gj.totalInfos.find(t => t.code === 'marketValue' || t.key === '시총'); if (mv) cap = joWon(mv.value); }
+      return { code, price: num(bj.closePrice), chg: num(bj.fluctuationsRatio), at: bj.localTradedAt || '', status: bj.marketStatus || '', cap };
+    });
+  }
+  function fetchLive(){
+    return Promise.allSettled(STOCKS.map(s => quote(s[0]))).then(rs => {
+      const q = rs.map(r => r.status === 'fulfilled' ? r.value : null);
+      const hd = q[0];
+      if (!hd || !hd.price) throw new Error('시세 응답 없음');
+      const caps = q.map(x => x && x.cap);
+      const date = (hd.at || '').slice(0, 10) || new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
+      return { date, at: hd.at, status: hd.status, price: hd.price, chg: hd.chg, caps, cap3: caps.every(c => c > 0) ? caps.reduce((a, c) => a + c, 0) : null, fetched: Date.now() };
+    });
+  }
+  function fetchMonthly(){
     const ctl = new AbortController(); setTimeout(() => ctl.abort(), 8000);
-    fetch(REMOTE + '?t=' + Date.now(), { signal: ctl.signal, cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(j => {
-      if (apply(j)) { try { localStorage.setItem('gojoseon_data', JSON.stringify(j)); } catch(e){} runDraws(); }
-    }).catch(() => {});
+    return fetch(REMOTE + '?t=' + Date.now(), { signal: ctl.signal, cache: 'no-store' }).then(r => r.ok ? r.json() : null).then(j => {
+      if (!apply(j)) throw new Error('데이터 형식 오류');
+      try { localStorage.setItem('gojoseon_data', JSON.stringify(j)); } catch(e){}
+    });
+  }
+  const $ = id => document.getElementById(id);
+  const fmtWon = v => v == null ? '—' : Math.round(v).toLocaleString('ko-KR') + '원';
+  function hhmm(t){ const d = new Date(t); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); }
+  function renderLive(){
+    if (!$('live-price')) return;
+    const L = LIVE;
+    $('live-price').textContent = L ? fmtWon(L.price) : '—';
+    const c = $('live-chg'); c.textContent = L && L.chg != null ? (L.chg > 0 ? '+' : '') + L.chg.toFixed(2) + '%' : '';
+    c.className = L && L.chg > 0 ? 'up' : L && L.chg < 0 ? 'down' : '';
+    $('live-cap').textContent = L && L.cap3 ? (Math.round(L.cap3 * 10) / 10).toLocaleString('ko-KR') + '조원' : '—';
+    $('live-when').textContent = L ? (L.at ? L.at.slice(5, 10).replace('-', '/') + ' ' + L.at.slice(11, 16) : L.date) + (L.status === 'OPEN' ? ' · 장중' : L.status ? ' · 장 마감' : '') : '아직 받지 않음';
+  }
+  let busy = false;
+  function refreshAll(){
+    if (busy) return; busy = true;
+    const btn = $('rf-btn'), st = $('rf-status');
+    if (btn) btn.disabled = true; if (st) st.textContent = '갱신 중…';
+    document.body.classList.add('rf-busy');
+    const msgs = [];
+    const m = fetchMonthly().catch(() => msgs.push('월간 데이터를 못 받아 저장된 값 사용'));
+    const l = fetchLive().then(L => { LIVE = L; try { localStorage.setItem('gojoseon_live', JSON.stringify(L)); } catch(e){} }).catch(() => msgs.push('실시간 시세를 못 받음'));
+    Promise.all([m, l]).then(() => {
+      rebuild(); runDraws(); renderLive();
+      if (st) st.textContent = '갱신 ' + hhmm(Date.now()) + (msgs.length ? ' · ' + msgs.join(' · ') : '');
+    }).finally(() => { busy = false; if (btn) btn.disabled = false; document.body.classList.remove('rf-busy'); });
+  }
+  let lastAuto = 0;
+  window.addEventListener('DOMContentLoaded', () => {
+    runDraws(); renderLive(); let t; window.addEventListener('resize', () => { clearTimeout(t); t = setTimeout(runDraws, 150); });
+    if ($('rf-btn')) $('rf-btn').addEventListener('click', refreshAll);
+    lastAuto = Date.now(); refreshAll();
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - lastAuto > 5 * 60e3) { lastAuto = Date.now(); refreshAll(); } });
   });
 })();
 </script>
@@ -105,13 +190,27 @@ html,body{margin:0;background:var(--color-bg);color:var(--color-fg)}
 [data-dash-source-state=refreshing] { opacity: .5; transition: opacity var(--cds-dur-slow); }
 .sb .fail { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: inherit; color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
 .sb .fail i { width: .375rem; height: .375rem; border-radius: 50%; background: var(--color-bad); display: inline-block; }
+.sb .rf-bar { display: flex; align-items: center; gap: var(--cds-gap-md); flex-wrap: wrap; }
+.sb #rf-btn { font: inherit; font-size: var(--cds-font-size-body); padding: 8px 16px; border-radius: 999px; border: 1px solid var(--cds-border); background: var(--color-panel); color: var(--color-fg); cursor: pointer; }
+.sb #rf-btn:disabled { opacity: .5; }
+.rf-busy .sb #rf-btn { animation: rfpulse 1s ease-in-out infinite; }
+@keyframes rfpulse { 50% { opacity: .35; } }
+.sb .live { gap: var(--cds-gap-xs); padding: var(--cds-pad-md); }
+.sb .live-row { display: flex; align-items: baseline; gap: var(--cds-gap-sm); flex-wrap: wrap; }
+.sb .live-num { font-family: var(--font-anthropic-serif); font-size: calc(var(--cds-font-size-title) * .85); font-variant-numeric: tabular-nums; }
 @media (max-width: 520px) { .sb .pos-row, .sb .pos-head { grid-template-columns: 7rem 1fr 3.8rem; } }
 </style>
 
 <div class="sb">
   <header style="display:grid;gap:var(--cds-gap-sm)">
-    <h1 id="top">고조선 <span class="version">v1.4</span></h1>
+    <h1 id="top">고조선 <span class="version">v1.5</span></h1>
     <p class="muted">조선업 사이클 추적 — 2008년 호황 vs 지금 · 기준월 <span data-draw="v" data-source="latest" data-field="month" data-fmt="text">—</span></p>
+    <div class="rf-bar"><button id="rf-btn" type="button">↻ 새로고침</button><span id="rf-status" class="muted">—</span></div>
+    <div class="live card">
+      <div class="live-row"><span class="muted">HD현대중공업</span><span class="live-num" id="live-price">—</span><b id="live-chg"></b></div>
+      <div class="live-row"><span class="muted">조선 3사 합산 시총</span><span class="live-num" id="live-cap">—</span></div>
+      <p class="muted" style="font-size:11px">시세 <span id="live-when">—</span> · 네이버 증권 · 새로고침하면 주가 차트·시가총액 차트·종합평가에 반영됩니다. 클락슨 수치·시총 비중은 월간 갱신.</p>
+    </div>
     <p class="lead">2008년 사이클 고점을 100으로 놓으면 이번 호황은 <b data-draw="v" data-source="cycle_score" data-field="score" data-fmt="int0">—</b>점입니다. 신조선가지수는 고점의 <b data-draw="v" data-source="position" data-field="ratio" data-where="id=price" data-fmt="pct01d">—</b>, 세계 수주잔량은 <b data-draw="v" data-source="position" data-field="ratio" data-where="id=backlog" data-fmt="pct01d">—</b>, 조선업 P/B는 <b data-draw="v" data-source="position" data-field="ratio" data-where="id=pb" data-fmt="pct01d">—</b>까지 왔지만, 한국 연간 수주량은 <b data-draw="v" data-source="position" data-field="ratio" data-where="id=orders" data-fmt="pct01d">—</b>에 그쳐 먼저 꺾였습니다.</p>
     <p class="muted">모든 수치는 클락슨리서치 월간 집계 보도, 증권사 리포트, 각사 공시에서 가져왔습니다. 투자 판단의 근거가 아니라 위치를 가늠하는 참고 지표입니다.</p>
   </header>
